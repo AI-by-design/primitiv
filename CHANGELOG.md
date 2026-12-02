@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/AI-by-design/primitiv/compare/v2.21.2...v3.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* Contract format 0.4.0 allows null in Token.value and Token.modes when Figma reports an alias whose target cannot be resolved.
+
+### Bug Fixes
+
+* preserve Figma variable alias bindings ([#165](https://github.com/AI-by-design/primitiv/issues/165)) ([1c3709e](https://github.com/AI-by-design/primitiv/commit/1c3709e50e80ef0a8591ca6ac2e7935d668d2f15))
+
 ## [2.21.2](https://github.com/AI-by-design/primitiv/compare/v2.21.1...v2.21.2) (2026-10-20)
 
 
