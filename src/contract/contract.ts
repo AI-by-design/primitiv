@@ -22,6 +22,11 @@ import {
   reconcileComponentFieldsWithDiagnostics
 } from "./component-reconciliation"
 
+interface TokenConflictEvidence {
+  known: ConflictEvidence[]
+  conflict?: Conflict
+}
+
 export class ContractBuilder {
   constructor(private config: PrimitivConfig) {}
 
@@ -65,8 +70,8 @@ export class ContractBuilder {
     const inferredRules = inferRules(mergedTokens, components)
 
     const contract: PrimitivContract = {
-      // 0.3.0: component keys went bare-name → qualified id (breaking shape change).
-      version: "0.3.0",
+      // 0.4.0 allows null effective token values when an alias cannot be resolved.
+      version: "0.4.0",
       generatedAt: new Date().toISOString(),
       sources: orderedSources.map((source) => source.name),
       sourceRoot: "",
@@ -97,131 +102,154 @@ export class ContractBuilder {
     conflicts: Conflict[]
   ): TokenMap {
     const merged: TokenMap = emptyTokenMap()
-
-    const seen: Record<string, Record<string, { adapter: string; value: string }>> = {}
+    const observedValues = new WeakMap<Token, Map<string | undefined, TokenConflictEvidence>>()
 
     for (const source of sources) {
+      const isAuthoritative = this.config.governance.sourceOfTruth === source.name
       for (const [category, tokens] of Object.entries(source.tokens)) {
         if (!merged[category]) merged[category] = {}
-        if (!seen[category]) seen[category] = {}
 
         for (const [name, token] of Object.entries(tokens)) {
-          if (seen[category][name]) {
-            if (!valuesEquivalent(seen[category][name].value, token.value, category)) {
-              const existingConflict = conflicts.find((c) => c.type === "token" && c.name === `${category}.${name}`)
-
-              if (existingConflict) {
-                existingConflict.sources.push({ source: token.source, value: token.value })
-                const fix = this.buildFixMessage("token", existingConflict.name, existingConflict.sources)
-                existingConflict.suggestedFix = fix.suggestedFix
-                existingConflict.actionable = fix.actionable
-              } else {
-                const firstToken = merged[category][name]
-                const conflictSources = [
-                  { source: firstToken.source, value: firstToken.value },
-                  { source: token.source, value: token.value }
-                ]
-                const fix = this.buildFixMessage("token", `${category}.${name}`, conflictSources)
-                conflicts.push({
-                  type: "token",
-                  scope: "cross-source",
-                  name: `${category}.${name}`,
-                  sources: conflictSources,
-                  resolution: "pending",
-                  suggestedFix: fix.suggestedFix,
-                  actionable: fix.actionable
-                })
-              }
-
-              if (this.config.governance.sourceOfTruth === source.name) {
-                // Default and mode values are independent evidence. Selecting a new default
-                // must never discard a mode the incoming source simply did not provide.
-                const existing = merged[category][name]
-                merged[category][name] = this.withRetainedModes(token, existing)
-                // Later sources must compare with the elected value, not the first source's
-                // value. This matters as soon as a third token-producing adapter participates.
-                seen[category][name] = { adapter: source.name, value: token.value }
-              }
-            }
-            this.mergeModes(merged[category][name], token, source.name, category, name, conflicts)
-          } else {
+          const existing = merged[category][name]
+          if (!existing) {
             merged[category][name] = this.copyTokenWithModeSources(token)
-            seen[category][name] = { adapter: source.name, value: token.value }
+            continue
           }
+
+          const knownValues = observedValues.get(existing) ?? new Map<string | undefined, TokenConflictEvidence>()
+          const conflictsWithExisting = this.recordTokenConflict({
+            category,
+            name: `${category}.${name}`,
+            existing,
+            incoming: token,
+            knownValues,
+            conflicts
+          })
+          if (isAuthoritative && (conflictsWithExisting || selectsAliasEvidence(existing, token))) {
+            // Modes have independent provenance and remain eligible when the default changes.
+            const { modes, modeSources } = existing
+            const selected = this.copyTokenWithModeSources(token)
+            delete selected.modes
+            delete selected.modeSources
+            merged[category][name] = { ...selected, ...(modes ? { modes, modeSources } : {}) }
+          }
+          observedValues.set(merged[category][name], knownValues)
+          this.mergeModes({
+            merged: merged[category][name],
+            incoming: token,
+            isAuthoritative,
+            category,
+            name,
+            knownValues,
+            conflicts
+          })
         }
       }
     }
 
+    for (const tokens of Object.values(merged)) {
+      for (const token of Object.values(tokens)) {
+        const references = getAliasReferences(token)
+        if (references.size > 0) {
+          token.references = [...new Set([...(token.references ?? []), ...references])].sort(compareStrings)
+        }
+      }
+    }
     return merged
   }
 
   private copyTokenWithModeSources(token: Token): Token {
-    if (!token.modes || Object.keys(token.modes).length === 0) return { ...token }
-    const modes = { ...token.modes }
-    const modeSources = Object.fromEntries(
-      Object.keys(modes).map((mode) => [mode, token.modeSources?.[mode] ?? token.source])
-    ) as Record<string, SourceProvenance>
-    return { ...token, modes, modeSources }
+    const copy = { ...token }
+    const aliases = getAliasReferences(token)
+    if (copy.references && aliases.size > 0) {
+      copy.references = copy.references.filter((reference) => !aliases.has(reference))
+      if (copy.references.length === 0) delete copy.references
+    }
+    if (!token.modes || Object.keys(token.modes).length === 0) return copy
+    copy.modes = modeRecord(Object.entries(token.modes))
+    copy.modeSources = modeRecord(Object.keys(copy.modes).map((mode) => [mode, modeSource(token, mode)]))
+    return copy
   }
 
-  private withRetainedModes(next: Token, existing: Token): Token {
-    const selected = this.copyTokenWithModeSources(next)
-    if (!existing.modes || Object.keys(existing.modes).length === 0) return selected
-    return { ...selected, modes: { ...existing.modes }, modeSources: { ...existing.modeSources } }
-  }
-
-  private mergeModes(
-    merged: Token,
-    incoming: Token,
-    sourceName: string,
-    category: string,
-    name: string,
+  private mergeModes(opts: {
+    merged: Token
+    incoming: Token
+    isAuthoritative: boolean
+    category: string
+    name: string
+    knownValues: Map<string | undefined, TokenConflictEvidence>
     conflicts: Conflict[]
-  ): void {
+  }): void {
+    const { merged, incoming } = opts
     if (!incoming.modes || Object.keys(incoming.modes).length === 0) return
-    if (!merged.modes) merged.modes = {}
-    if (!merged.modeSources) merged.modeSources = {}
+    merged.modes ??= modeRecord([])
+    merged.modeSources ??= modeRecord([])
 
     for (const [mode, value] of Object.entries(incoming.modes)) {
-      const incomingSource = incoming.modeSources?.[mode] ?? incoming.source
+      const incomingMode = { source: modeSource(incoming, mode), value }
       const existingValue = merged.modes[mode]
-      if (existingValue === undefined) {
-        merged.modes[mode] = value
-        merged.modeSources[mode] = incomingSource
-        continue
-      }
-      if (valuesEquivalent(existingValue, value, category)) continue
-
-      const existingSource = merged.modeSources[mode] ?? merged.source
-      const conflictName = `${category}.${name}.modes.${mode}`
-      const existingConflict = conflicts.find((c) => c.type === "token" && c.name === conflictName)
-      if (existingConflict) {
-        existingConflict.sources.push({ source: incomingSource, value })
-        const fix = this.buildFixMessage("token", conflictName, existingConflict.sources)
-        existingConflict.suggestedFix = fix.suggestedFix
-        existingConflict.actionable = fix.actionable
-      } else {
-        const conflictSources = [
-          { source: existingSource, value: existingValue },
-          { source: incomingSource, value }
-        ]
-        const fix = this.buildFixMessage("token", conflictName, conflictSources)
-        conflicts.push({
-          type: "token",
-          scope: "cross-source",
-          name: conflictName,
-          sources: conflictSources,
-          resolution: "pending",
-          suggestedFix: fix.suggestedFix,
-          actionable: fix.actionable
+      if (existingValue !== undefined) {
+        const existingMode = { source: merged.modeSources[mode] ?? merged.source, value: existingValue }
+        const conflictsWithExisting = this.recordTokenConflict({
+          category: opts.category,
+          name: `${opts.category}.${opts.name}.modes.${mode}`,
+          existing: existingMode,
+          incoming: incomingMode,
+          knownValues: opts.knownValues,
+          mode,
+          conflicts: opts.conflicts
         })
+        if (!opts.isAuthoritative || (!conflictsWithExisting && !selectsAliasEvidence(existingMode, incomingMode))) {
+          continue
+        }
       }
 
-      if (this.config.governance.sourceOfTruth === sourceName) {
-        merged.modes[mode] = value
-        merged.modeSources[mode] = incomingSource
-      }
+      merged.modes[mode] = value
+      merged.modeSources[mode] = incomingMode.source
     }
+  }
+
+  private recordTokenConflict(opts: {
+    category: string
+    name: string
+    existing: Pick<Token, "source" | "value">
+    incoming: Pick<Token, "source" | "value">
+    knownValues: Map<string | undefined, TokenConflictEvidence>
+    mode?: string
+    conflicts: Conflict[]
+  }): boolean {
+    const { category, name, existing, incoming, knownValues, mode, conflicts } = opts
+    const evidence = knownValues.get(mode) ?? {
+      known: existing.value === null ? [] : [{ source: existing.source, value: existing.value }]
+    }
+    knownValues.set(mode, evidence)
+    if (incoming.value === null) return false
+
+    const incomingEvidence = { source: incoming.source, value: incoming.value }
+    const disagrees = evidence.known.some(
+      (previous) => !valuesEquivalent(previous.value, incomingEvidence.value, category)
+    )
+    evidence.known.push(incomingEvidence)
+
+    if (evidence.conflict) {
+      const fix = this.buildTokenFixMessage({ category, name, sources: evidence.known })
+      evidence.conflict.suggestedFix = fix.suggestedFix
+      evidence.conflict.actionable = fix.actionable
+    } else if (disagrees) {
+      const fix = this.buildTokenFixMessage({ category, name, sources: evidence.known })
+      evidence.conflict = {
+        type: "token",
+        scope: "cross-source",
+        name,
+        sources: evidence.known,
+        resolution: "pending",
+        suggestedFix: fix.suggestedFix,
+        actionable: fix.actionable
+      }
+      conflicts.push(evidence.conflict)
+    }
+
+    return existing.value !== null && !valuesEquivalent(existing.value, incoming.value, category)
   }
 
   private mergeComponents(sources: Array<{ name: string; tokens: TokenMap; components: ComponentMap }>): {
@@ -349,50 +377,36 @@ export class ContractBuilder {
     return out
   }
 
-  private buildFixMessage(
-    conflictType: "token" | "component",
-    name: string,
-    sources: Array<{ source: { adapter: string }; value: string }>
-  ): { suggestedFix: string; actionable: boolean } {
+  private buildTokenFixMessage({
+    category,
+    name,
+    sources
+  }: {
+    category: string
+    name: string
+    sources: ConflictEvidence[]
+  }): { suggestedFix: string; actionable: boolean } {
     const sot = this.config.governance.sourceOfTruth
     const winner = sources.find((s) => s.source.adapter === sot)
-    const losers = sources.filter((s) => s.source.adapter !== sot)
     const displayName = safeDisplayText(name)
-    const displaySourceOfTruth = safeDisplayText(sot)
-
-    if (conflictType === "token") {
-      if (winner) {
-        return {
-          suggestedFix:
-            `Token '${displayName}' conflicts across sources. ` +
-            `'${displaySourceOfTruth}' is the source of truth. Review the labelled source evidence, then ` +
-            `update ${losers.map((s) => `'${safeDisplayText(s.source.adapter)}'`).join(", ")} to match, ` +
-            `or change \`governance.sourceOfTruth\` in primitiv.config.js.`,
-          actionable: true
-        }
-      }
-      return {
-        suggestedFix:
-          `Token '${displayName}' conflicts across sources. Review the labelled source evidence. ` +
-          `No source of truth is configured for the participating sources. ` +
-          `Set \`governance.sourceOfTruth\` in primitiv.config.js to resolve.`,
-        actionable: false
-      }
-    }
 
     if (winner) {
+      const losers = sources.filter(
+        (s) => s.source.adapter !== sot && !valuesEquivalent(s.value, winner.value, category)
+      )
       return {
         suggestedFix:
-          `Component '${displayName}' is defined in multiple sources. ` +
-          `'${displaySourceOfTruth}' is the source of truth. Review the labelled source evidence, then ` +
-          `remove the duplicate from ${losers.map((s) => `'${safeDisplayText(s.source.adapter)}'`).join(", ")}, ` +
+          `Token '${displayName}' conflicts across sources. ` +
+          `'${safeDisplayText(sot)}' is the source of truth. Review the labelled source evidence, then ` +
+          `update ${losers.map((s) => `'${safeDisplayText(s.source.adapter)}'`).join(", ")} to match, ` +
           `or change \`governance.sourceOfTruth\` in primitiv.config.js.`,
         actionable: true
       }
     }
     return {
       suggestedFix:
-        `Component '${displayName}' is defined in multiple sources. Review the labelled source evidence. ` +
+        `Token '${displayName}' conflicts across sources. Review the labelled source evidence. ` +
+        `No source of truth is configured for the participating sources. ` +
         `Set \`governance.sourceOfTruth\` in primitiv.config.js to resolve.`,
       actionable: false
     }
@@ -406,6 +420,44 @@ function compareConflictEvidence(a: ConflictEvidence, b: ConflictEvidence): numb
     compareStrings(JSON.stringify(a.factPath ?? []), JSON.stringify(b.factPath ?? [])) ||
     compareStrings(a.value, b.value)
   )
+}
+
+function selectsAliasEvidence(
+  existing: Pick<Token, "source" | "value">,
+  incoming: Pick<Token, "source" | "value">
+): boolean {
+  return (
+    existing.value === null ||
+    incoming.value === null ||
+    aliasReference(existing.source) !== undefined ||
+    aliasReference(incoming.source) !== undefined
+  )
+}
+
+function getAliasReferences(token: Token): Set<string> {
+  const references = new Set<string>()
+  for (const source of [token.source, ...Object.values(token.modeSources ?? {})]) {
+    const reference = aliasReference(source)
+    if (reference !== undefined) references.add(reference)
+  }
+  return references
+}
+
+function aliasReference(source: SourceProvenance): string | undefined {
+  const alias = source.adapter === "figma" ? source.metadata?.variableAlias : undefined
+  return alias?.key ?? alias?.id
+}
+
+function modeSource(token: Token, mode: string): SourceProvenance {
+  return token.modeSources && Object.getOwnPropertyDescriptor(token.modeSources, mode)
+    ? token.modeSources[mode]
+    : token.source
+}
+
+function modeRecord<T>(entries: Iterable<readonly [string, T]>): Record<string, T> {
+  const record = Object.fromEntries(entries)
+  Object.setPrototypeOf(record, null)
+  return record
 }
 
 function compareStrings(a: string, b: string): number {

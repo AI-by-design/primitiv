@@ -280,6 +280,100 @@ describe("verify", () => {
     expect(result.drift.changes).toContain("token mode changed: colors.color-bg (dark: #111111 → #000000)")
   })
 
+  test("resolution and binding drift remain distinct from literal value drift", async () => {
+    fs.writeFileSync(
+      path.join(tempDir, "styles.css"),
+      `:root { --color-bg: #ffffff; }
+.dark { --color-bg: #000000; }`
+    )
+    writeConfig(tempDir)
+    const tokens = emptyTokenMap()
+    const source = { adapter: "figma" as const, metadata: { variableAlias: { id: "VariableID:unavailable" } } }
+    tokens.colors["color-bg"] = {
+      name: "color-bg",
+      value: null,
+      source,
+      modes: { dark: null, dim: null },
+      modeSources: { dark: source, dim: source }
+    }
+    writeContract(tempDir, { tokens })
+
+    const result = await verify(undefined, { cwd: tempDir })
+    expect(result.status).toBe("stale")
+    expect(result.drift.changes).toEqual([
+      "token alias binding changed: colors.color-bg",
+      "token value resolution changed: colors.color-bg (resolved)",
+      "token alias binding changed: colors.color-bg (dark)",
+      "token value resolution changed: colors.color-bg (dark) (resolved)",
+      "token mode removed: colors.color-bg (dim)"
+    ])
+  })
+
+  test("verify detects an alias binding at the same value and loss of resolution at the same binding", async () => {
+    fs.writeFileSync(
+      path.join(tempDir, "primitiv.config.js"),
+      `module.exports = {
+      sources: { figma: { token: "test-token", fileId: "demo-file" } },
+      governance: { sourceOfTruth: "figma", onConflict: "warn" },
+      output: { path: "./primitiv.contract.json" }
+    }`
+    )
+    const white = { r: 1, g: 1, b: 1, a: 1 }
+    const alias = (id: string) => ({ type: "VARIABLE_ALIAS", id })
+    const color = (id: string, valuesByMode: Record<string, unknown>) => ({
+      id,
+      key: `key-${id}`,
+      name: `color/${id}`,
+      resolvedType: "COLOR",
+      variableCollectionId: "palette",
+      valuesByMode
+    })
+    let variables = {
+      brand: color("brand", { light: white, dark: alias("dark") }),
+      light: color("light", { light: white }),
+      dark: color("dark", { light: white, dark: white })
+    }
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      if (url.endsWith("/component_sets")) return Response.json({ meta: { component_sets: [] } })
+      if (url.endsWith("/components")) return Response.json({ meta: { components: [] } })
+      return Response.json({
+        meta: {
+          variables,
+          variableCollections: {
+            palette: {
+              defaultModeId: "light",
+              modes: [
+                { modeId: "light", name: "Light" },
+                { modeId: "dark", name: "Dark" }
+              ]
+            }
+          }
+        }
+      })
+    }) as typeof fetch
+    try {
+      const committed = await buildContract(undefined, { cwd: tempDir, silent: true })
+      writeContract(tempDir, committed)
+      variables = {
+        brand: color("brand", { light: alias("light"), dark: alias("dark") }),
+        light: variables.light,
+        dark: color("dark", { light: white })
+      }
+      const result = await verify(undefined, { cwd: tempDir })
+      expect(result.status).toBe("stale")
+      expect(result.drift.changes).toContain("token alias binding changed: colors.color-brand")
+      expect(result.drift.changes).toContain("token value resolution changed: colors.color-brand (dark) (unresolved)")
+      expect(result.drift.changes.some((change) => change.startsWith("token mode changed: colors.color-brand"))).toBe(
+        false
+      )
+      expect(result.drift.changes).not.toContain("token alias binding changed: colors.color-brand (dark)")
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test("equivalent default and mode spellings do not make a contract stale", async () => {
     fs.writeFileSync(
       path.join(tempDir, "styles.css"),
@@ -1049,13 +1143,16 @@ describe("verify — failed sources", () => {
       }) as typeof fetch
       const committed = await buildContract(undefined, { cwd: tempDir, silent: true })
       expect(committed.tokens.colors["color-brand"]?.modeSources?.dark?.adapter).toBe("figma")
+      const token = committed.tokens.colors["color-brand"]
+      token.source = { adapter: "figma", metadata: { variableAlias: { id: "VariableID:missing" } } }
+      token.value = null
       fs.writeFileSync(path.join(tempDir, "primitiv.contract.json"), JSON.stringify(committed, null, 2))
 
       globalThis.fetch = (async () => {
         throw new Error("offline")
       }) as typeof fetch
       const result = await verify(undefined, { cwd: tempDir })
-      expect(result.drift.changes.some((change) => change.includes("mode removed"))).toBe(false)
+      expect(result.drift.changes).toEqual([])
       expect(result.status).toBe("clean")
       expect(result.failedSources).toEqual([
         { name: "figma", error: "Figma API request failed. Check your network connection and try again." }
@@ -1515,6 +1612,22 @@ describe("verify — invalid contract", () => {
     const result = await verify(undefined, { cwd: tempDir })
     expect(result.status).toBe("invalid-contract")
     expect(result.messages.join("\n")).toContain("tokens.custom.brand.source.adapter")
+  })
+
+  test("default verification validates bounded alias evidence on defaults and modes", async () => {
+    writeConfig(tempDir)
+    const oversized = { adapter: "figma", metadata: { variableAlias: { id: "🟦".repeat(300) } } }
+    const malformed = { adapter: "figma", metadata: { variableAlias: { id: "valid", key: [] } } }
+    const contract = rawContract(tempDir)
+    contract.tokens = {
+      colors: { brand: { value: "#fff", source: oversized, modes: { dark: "#000" }, modeSources: { dark: malformed } } }
+    }
+    writeRawContract(tempDir, contract)
+
+    const result = await verify(undefined, { cwd: tempDir })
+    expect(result.status).toBe("invalid-contract")
+    expect(result.messages.join("\n")).toContain("tokens.colors.brand.source.metadata.variableAlias")
+    expect(result.messages.join("\n")).toContain("tokens.colors.brand.modeSources.dark.metadata.variableAlias")
   })
 
   test("non-pending conflict identity fields stay opaque because verify never renders them", async () => {

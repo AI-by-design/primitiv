@@ -5,6 +5,7 @@ import {
   guidanceHealthSchema,
   guidanceOriginSchema
 } from "../rationale/schema"
+import { figmaAliasBindingSchema, unresolvedFigmaAliasSourceSchema } from "../token-evidence"
 import { primitivContractSchema } from "../types"
 
 // Internal schema dependencies precede the exported schemas they initialize eagerly at module load.
@@ -100,17 +101,43 @@ export const verifySharedContractSchema = z.looseObject({
 // Token provenance is deliberately optional here: default verify already treats
 // its absence as unknown for failed-source suppression. When present, its reached
 // adapter must be safe to use as a source-status identity.
-const optionalTokenProvenanceSchema = z.looseObject({
-  adapter: sourceAdapterSchema.optional()
-})
+const optionalTokenProvenanceSchema = z
+  .looseObject({ adapter: sourceAdapterSchema.optional() })
+  .superRefine((source, ctx) => {
+    if (source.adapter !== "figma") return
+    const metadata = source.metadata
+    if (!metadata || typeof metadata !== "object") return
+    const binding = Object.getOwnPropertyDescriptor(metadata, "variableAlias")
+    if (binding && !figmaAliasBindingSchema.safeParse(binding.value).success) {
+      ctx.addIssue({ code: "custom", path: ["metadata", "variableAlias"], message: "must identify the Figma alias" })
+    }
+  })
 
-const verifyTokenSchema = z.looseObject({
-  value: z.string(),
-  rationale: z.unknown().optional(),
-  source: optionalTokenProvenanceSchema.optional(),
-  modes: z.record(z.string(), z.string()).optional(),
-  modeSources: z.record(z.string(), optionalTokenProvenanceSchema).optional()
-})
+const effectiveTokenValueSchema = z.string().nullable()
+const verifyTokenSchema = z
+  .looseObject({
+    value: effectiveTokenValueSchema,
+    rationale: z.unknown().optional(),
+    source: optionalTokenProvenanceSchema.optional(),
+    modes: ownRecordSchema(effectiveTokenValueSchema).optional(),
+    modeSources: ownRecordSchema(optionalTokenProvenanceSchema).optional()
+  })
+  .superRefine((token, ctx) => {
+    if (token.value === null && !unresolvedFigmaAliasSourceSchema.safeParse(token.source).success) {
+      ctx.addIssue({ code: "custom", path: ["source"], message: "must identify the unresolved Figma alias" })
+    }
+    for (const [mode, value] of Object.entries(token.modes ?? {})) {
+      if (value !== null) continue
+      const source = Object.getOwnPropertyDescriptor(token.modeSources ?? {}, mode)?.value
+      if (!unresolvedFigmaAliasSourceSchema.safeParse(source).success) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["modeSources", mode],
+          message: "must identify the unresolved Figma alias"
+        })
+      }
+    }
+  })
 
 const positiveRelationshipCountSchema = z.number().int().positive()
 

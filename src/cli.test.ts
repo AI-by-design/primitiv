@@ -148,7 +148,7 @@ export function Button({
       const firstContract = JSON.parse(fs.readFileSync(contractPath, "utf-8"))
       const firstButton = firstContract.components.Button
 
-      expect(firstContract.version).toBe("0.3.0")
+      expect(firstContract.version).toBe("0.4.0")
       expect(firstContract.sourceStatuses.codebase.status).toBe("ok")
       expect(firstContract.conflicts).toEqual([])
       expect(firstButton).toMatchObject({ name: "Button", displayName: "Button", kind: "component" })
