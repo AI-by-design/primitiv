@@ -180,7 +180,10 @@ export interface SourceProvenance {
   adapter: SourceAdapter
   file?: string
   line?: number
-  metadata?: Record<string, unknown>
+  metadata?: Record<string, unknown> & {
+    // Direct Figma binding for this value. The ID is observed even when the target is unavailable.
+    variableAlias?: { id: string; key?: string }
+  }
 }
 
 // Scan outcome per known source, recorded on every build so the contract can
@@ -273,18 +276,15 @@ export type LintCategory = (typeof LINT_CATEGORIES)[number]
 
 export interface Token {
   name: string
-  value: string
+  // Null means Figma observed a binding but could not determine its effective value.
+  value: string | null
   source: SourceProvenance
+  // Direct targets across the selected default and modes. Figma prefers published keys over local IDs.
   references?: string[]
   rationale?: Rationale
-  // Theme-scoped values keyed by mode (`dark`, `light`, `dim`, …). `value` is the default —
-  // the value under `:root`/unscoped selectors — while each entry here is the SAME token's value
-  // under a theme selector (`.dark`, `[data-theme="dim"]`) or `@media (prefers-color-scheme: …)`.
-  // A theme value is the token in another mode, not a separate token, so it lives here instead of
-  // spawning a `-dark` name or a false cross-value conflict. Mirrors Figma's valuesByMode with a
-  // default mode: future non-default Figma modes land in this field with no schema change. Absent
-  // when the token has no theme variants.
-  modes?: Record<string, string>
+  // Effective values by named mode, such as a CSS theme or a Figma collection mode.
+  // A null entry preserves an observed mode whose alias could not be resolved.
+  modes?: Record<string, string | null>
   // Provenance for each theme-mode value. This stays separate from `source`, whose value tracks
   // the default token only: governance may legitimately select a default from one source and a
   // mode from another. Optional for backwards compatibility with existing contracts.

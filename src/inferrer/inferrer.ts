@@ -1,4 +1,4 @@
-import type { Component, ComponentMap, InferredRule, InferredRules, TokenMap } from "../types"
+import type { Component, ComponentMap, InferredRule, InferredRules, Token, TokenMap } from "../types"
 
 // Canonical rule categories — match the token-map vocabulary so every MCP tool
 // filters on one spelling (see CATEGORY_VOCAB_PLAN.md).
@@ -27,17 +27,18 @@ function flattenTokens(tokenMap: TokenMap): FlatToken[] {
   )
 }
 
-type FlatToken = { name: string; value: string; category: string; modes?: Record<string, string> }
+type FlatToken = Pick<Token, "name" | "value" | "modes"> & { category: string }
 
 export function inferRules(tokenMap: TokenMap, componentMap: ComponentMap): InferredRules {
   const tokens = flattenTokens(tokenMap)
+  const valuedTokens = tokens.filter((token): token is FlatToken & { value: string } => token.value !== null)
   const components = Object.values(componentMap)
 
   const rules: InferredRule[] = [
-    ...inferSpacingRules(tokens),
+    ...inferSpacingRules(valuedTokens),
     ...inferColorRules(tokens),
-    ...inferBorderRadiusRules(tokens),
-    ...inferTypographyRules(tokens),
+    ...inferBorderRadiusRules(valuedTokens),
+    ...inferTypographyRules(valuedTokens),
     ...inferNamingRules(tokens),
     ...inferComponentRules(components)
   ]
@@ -262,7 +263,7 @@ function inferTypographyRules(tokens: Array<{ name: string; value: string; categ
 
 // ─── Naming conventions ──────────────────────────────────────────────────────
 
-function inferNamingRules(tokens: Array<{ name: string; value: string; category: string }>): InferredRule[] {
+function inferNamingRules(tokens: FlatToken[]): InferredRule[] {
   const rules: InferredRule[] = []
   const allTokens = tokens
   if (allTokens.length === 0) return rules

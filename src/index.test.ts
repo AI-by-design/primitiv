@@ -554,6 +554,159 @@ describe("buildContract — source scan statuses", () => {
   })
 })
 
+describe("buildContract with Figma variable aliases", () => {
+  const white = { r: 1, g: 1, b: 1, a: 1 }
+  const alias = (id: string) => ({ type: "VARIABLE_ALIAS", id })
+  const color = (id: string, valuesByMode: Record<string, unknown>) => ({
+    id,
+    key: `key-${id}`,
+    name: `color/${id}`,
+    resolvedType: "COLOR",
+    variableCollectionId: "palette",
+    valuesByMode
+  })
+
+  async function scan(variables: ReturnType<typeof color>[], otherCollections: Record<string, unknown> = {}) {
+    writeConfig(`module.exports = {
+      sources: { figma: { token: "test", fileId: "palette" } },
+      governance: { sourceOfTruth: "figma", onConflict: "warn" },
+      output: { path: "./primitiv.contract.json" }
+    }`)
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input)
+      if (url.endsWith("/components")) return Response.json({ meta: { components: [] } })
+      if (url.endsWith("/component_sets")) return Response.json({ meta: { component_sets: [] } })
+      if (!url.endsWith("/variables/local")) throw new Error(`Unexpected URL: ${url}`)
+      return Response.json({
+        meta: {
+          variables: Object.fromEntries(variables.map((variable) => [variable.id, variable])),
+          variableCollections: {
+            ...otherCollections,
+            palette: {
+              defaultModeId: "light",
+              modes: [
+                { modeId: "light", name: "Light" },
+                { modeId: "dark", name: "Dark" }
+              ]
+            }
+          }
+        }
+      })
+    }) as typeof fetch
+    try {
+      return await buildContract(undefined, { cwd: tempDir, silent: true })
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+
+  test("keeps a color variable when its default becomes a local alias", async () => {
+    const base = await scan([color("surface", { light: white }), color("white", { light: white })])
+    const head = await scan([color("surface", { light: alias("white") }), color("white", { light: white })])
+    expect(head.sourceStatuses?.figma).toEqual(base.sourceStatuses?.figma)
+    expect(head.tokens.colors["color-surface"]).toMatchObject({
+      name: "color-surface",
+      value: "#ffffff",
+      references: ["key-white"],
+      source: { adapter: "figma", metadata: { variableId: "surface", variableKey: "key-surface" } }
+    })
+  })
+
+  test("follows chains in the selected mode and records only each immediate binding", async () => {
+    const black = { r: 0, g: 0, b: 0, a: 1 }
+    const contract = await scan([
+      color("surface", { light: alias("middle"), dark: alias("ink") }),
+      color("middle", { light: alias("ink"), dark: alias("ink") }),
+      color("ink", { light: white, dark: black })
+    ])
+    expect(contract.tokens.colors["color-surface"]).toMatchObject({
+      value: "#ffffff",
+      modes: { dark: "#000000" },
+      references: ["key-ink", "key-middle"],
+      source: { metadata: { variableAlias: { id: "middle", key: "key-middle" } } },
+      modeSources: { dark: { metadata: { modeId: "dark", variableAlias: { id: "ink", key: "key-ink" } } } }
+    })
+    expect(contract.tokens.colors["color-middle"].references).toEqual(["key-ink"])
+  })
+
+  test("retains unavailable and cyclic bindings independently in each mode", async () => {
+    const contract = await scan([
+      color("surface", { light: alias("missing"), dark: alias("ink") }),
+      color("ink", { light: alias("ink"), dark: alias("surface") }),
+      color("page", { light: white, dark: alias("absent") }),
+      color("border", { light: alias("surface"), dark: white })
+    ])
+    expect(contract.sourceStatuses?.figma).toMatchObject({ status: "ok", tokens: 4 })
+    expect(contract.tokens.colors["color-surface"]).toMatchObject({
+      value: null,
+      modes: { dark: null },
+      references: ["key-ink", "missing"],
+      source: { metadata: { variableAlias: { id: "missing" } } }
+    })
+    expect(contract.tokens.colors["color-ink"]).toMatchObject({
+      value: null,
+      modes: { dark: null },
+      references: ["key-ink", "key-surface"]
+    })
+    expect(contract.tokens.colors["color-page"]).toMatchObject({
+      value: "#ffffff",
+      modes: { dark: null },
+      references: ["absent"],
+      modeSources: { dark: { metadata: { variableAlias: { id: "absent" } } } }
+    })
+    const border = contract.tokens.colors["color-border"]
+    expect(border.value).toBeNull()
+    expect(border.modes).toEqual({ dark: "#ffffff" })
+    expect(border.modeSources?.dark.metadata?.variableAlias).toBeUndefined()
+  })
+
+  test("resolves a single-mode collection across the file and leaves independent mode selections unknown", async () => {
+    const contract = await scan(
+      [
+        color("surface", { light: alias("paper"), dark: alias("ink") }),
+        color("panel", { light: alias("ink"), dark: alias("paper") }),
+        { ...color("paper", { plain: white }), variableCollectionId: "base" },
+        { ...color("ink", { day: white, night: { r: 0, g: 0, b: 0, a: 1 } }), variableCollectionId: "theme" }
+      ],
+      {
+        base: { defaultModeId: "plain", modes: [{ modeId: "plain", name: "Base" }] },
+        theme: {
+          defaultModeId: "day",
+          modes: [
+            { modeId: "day", name: "Light" },
+            { modeId: "night", name: "Dark" }
+          ]
+        }
+      }
+    )
+    expect(contract.tokens.colors["color-surface"]).toMatchObject({
+      value: "#ffffff",
+      modes: { dark: null },
+      references: ["key-ink", "key-paper"]
+    })
+    expect(contract.tokens.colors["color-panel"]).toMatchObject({
+      value: "#ffffff",
+      modes: { dark: "#ffffff" }
+    })
+  })
+
+  test("a missing target mode or deleted target cannot supply a stale color", async () => {
+    const deleted = { ...color("deleted", { light: white }), deletedButReferenced: true }
+    const contract = await scan([
+      color("surface", { light: alias("deleted"), dark: alias("paper") }),
+      color("paper", { light: white }),
+      deleted
+    ])
+    expect(contract.sourceStatuses?.figma).toMatchObject({ status: "ok", tokens: 2 })
+    expect(contract.tokens.colors["color-surface"]).toMatchObject({
+      value: null,
+      modes: { dark: null },
+      references: ["key-deleted", "key-paper"]
+    })
+  })
+})
+
 describe("build — codebase and Figma integration", () => {
   test("reconciles equivalent CSS and Figma colors without a false conflict", async () => {
     const originalFetch = globalThis.fetch

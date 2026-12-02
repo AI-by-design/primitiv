@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import type { Component, ComponentMap, PrimitivConfig, PrimitivContract } from "../types"
+import type { Component, ComponentMap, PrimitivConfig, PrimitivContract, Token } from "../types"
 import { emptyTokenMap, primitivContractSchema, TOKEN_CATEGORIES } from "../types"
 import { ContractBuilder } from "./contract"
 
@@ -28,9 +28,9 @@ function buildWith(componentsBySource: Array<{ name: string; components: Compone
 }
 
 describe("component merge (path-qualified identity)", () => {
-  test("contract version is 0.3.0 (bare-name → qualified-id shape change)", () => {
+  test("contract format version supports unknown effective token values", () => {
     const contract = buildWith([])
-    expect(contract.version).toBe("0.3.0")
+    expect(contract.version).toBe("0.4.0")
   })
 
   test("same-name components from one source coexist instead of overwriting", () => {
@@ -377,7 +377,7 @@ describe("component merge (path-qualified identity)", () => {
         }
       ])
 
-      expect(contract.version).toBe("0.3.0")
+      expect(contract.version).toBe("0.4.0")
       expect(contract.components["components/Button"]?.uses).toEqual({
         "components/Icon": 2,
         "components/Spinner": 1
@@ -421,13 +421,13 @@ describe("component merge (path-qualified identity)", () => {
         { name: "codebase", tokens: emptyTokenMap(), components: { "components/Button": button } }
       ])
 
-      expect(contract.version).toBe("0.3.0")
+      expect(contract.version).toBe("0.4.0")
       expect(contract.components["components/Button"]?.props).toEqual(button.props)
       expect(contract.conflicts).toHaveLength(0)
 
       builder.save(contract)
       const serialized = JSON.parse(fs.readFileSync(outputPath, "utf-8")) as PrimitivContract
-      expect(serialized.version).toBe("0.3.0")
+      expect(serialized.version).toBe("0.4.0")
       expect(serialized.components["components/Button"]?.props).toEqual(button.props)
       expect(serialized.conflicts).toHaveLength(0)
     } finally {
@@ -636,7 +636,7 @@ describe("token value equivalence", () => {
 })
 
 describe("theme-mode reconciliation", () => {
-  function tokenSource(adapter: "codebase" | "figma", value: string, modes?: Record<string, string>) {
+  function tokenSource(adapter: "codebase" | "figma" | "storybook", value: Token["value"], modes?: Token["modes"]) {
     const tokens = emptyTokenMap()
     tokens.colors.brand = {
       name: "brand",
@@ -672,6 +672,163 @@ describe("theme-mode reconciliation", () => {
     expect(contract.conflicts).toEqual([])
     expect(contract.tokens.colors.brand?.modes?.dark).toBe("#000")
     expect(contract.tokens.colors.brand?.modeSources?.dark?.adapter).toBe("codebase")
+  })
+
+  test("authoritative aliases retain default and mode provenance even when the values agree", () => {
+    const codebase = tokenSource("codebase", "#fff", { dark: "#000", contrast: "#ff0" })
+    const figma = tokenSource("figma", "#fff", { dark: "#000", dim: "#555" })
+    const defaultAlias = { id: "white-id", key: "white-key" }
+    const darkAlias = { id: "black-id", key: "black-key" }
+    figma.tokens.colors.brand.source.metadata = { variableAlias: defaultAlias }
+    figma.tokens.colors.brand.modeSources = {
+      dark: { adapter: "figma", metadata: { variableAlias: darkAlias } },
+      dim: { adapter: "figma", metadata: { variableAlias: darkAlias } }
+    }
+    figma.tokens.colors.brand.references = ["black-key", "white-key"]
+    const contract = new ContractBuilder(config("figma")).build([codebase, figma])
+
+    expect(contract.conflicts).toEqual([])
+    expect(contract.tokens.colors.brand).toMatchObject({
+      source: { adapter: "figma", metadata: { variableAlias: defaultAlias } },
+      modes: { dark: "#000", dim: "#555", contrast: "#ff0" },
+      modeSources: {
+        dark: { adapter: "figma", metadata: { variableAlias: darkAlias } },
+        contrast: { adapter: "codebase" }
+      },
+      references: ["black-key", "white-key"]
+    })
+  })
+
+  test("unknown aliases do not create conflicts and references follow the selected default and modes", () => {
+    const codebase = tokenSource("codebase", "#fff", { dark: "#000" })
+    const figma = tokenSource("figma", null, { dark: null, dim: null })
+    const defaultAlias = { id: "white-id", key: "white-key" }
+    const darkAlias = { id: "black-id", key: "black-key" }
+    const dimAlias = { id: "dim-id" }
+    figma.tokens.colors.brand.source.metadata = { variableAlias: defaultAlias }
+    figma.tokens.colors.brand.modeSources = {
+      dark: { adapter: "figma", metadata: { variableAlias: darkAlias } },
+      dim: { adapter: "figma", metadata: { variableAlias: dimAlias } }
+    }
+    figma.tokens.colors.brand.references = ["black-key", "dim-id", "white-key"]
+
+    const figmaWins = new ContractBuilder(config("figma")).build([codebase, figma])
+    expect(figmaWins.conflicts).toEqual([])
+    expect(figmaWins.tokens.colors.brand).toMatchObject({
+      value: null,
+      source: { adapter: "figma", metadata: { variableAlias: defaultAlias } },
+      modes: { dark: null, dim: null },
+      modeSources: {
+        dark: { adapter: "figma", metadata: { variableAlias: darkAlias } },
+        dim: { adapter: "figma", metadata: { variableAlias: dimAlias } }
+      },
+      references: ["black-key", "dim-id", "white-key"]
+    })
+
+    codebase.tokens.colors.brand.references = ["code-reference"]
+    const codebaseWins = new ContractBuilder(config("codebase")).build([codebase, figma])
+    expect(codebaseWins.conflicts).toEqual([])
+    expect(codebaseWins.tokens.colors.brand).toMatchObject({
+      value: "#fff",
+      source: { adapter: "codebase" },
+      modes: { dark: "#000", dim: null },
+      modeSources: {
+        dark: { adapter: "codebase" },
+        dim: { adapter: "figma", metadata: { variableAlias: dimAlias } }
+      },
+      references: ["code-reference", "dim-id"]
+    })
+  })
+
+  test("a selected unknown leaves conflicts between known values visible", () => {
+    const figma = tokenSource("figma", null, { dark: null })
+    figma.tokens.colors.brand.source.metadata = { variableAlias: { id: "white-id" } }
+    figma.tokens.colors.brand.modeSources = {
+      dark: { adapter: "figma", metadata: { variableAlias: { id: "black-id" } } }
+    }
+    const contract = new ContractBuilder(config("figma", "auto-resolve")).build([
+      tokenSource("codebase", "#fff", { dark: "#000" }),
+      figma,
+      tokenSource("storybook", "#ccc", { dark: "#222" })
+    ])
+
+    expect(contract.tokens.colors.brand).toMatchObject({
+      value: null,
+      source: { adapter: "figma" },
+      modes: { dark: null },
+      modeSources: { dark: { adapter: "figma" } }
+    })
+    expect(contract.conflicts).toMatchObject([
+      {
+        name: "colors.brand",
+        resolution: "pending",
+        sources: [
+          { source: { adapter: "codebase" }, value: "#fff" },
+          { source: { adapter: "storybook" }, value: "#ccc" }
+        ]
+      },
+      {
+        name: "colors.brand.modes.dark",
+        resolution: "pending",
+        sources: [
+          { source: { adapter: "codebase" }, value: "#000" },
+          { source: { adapter: "storybook" }, value: "#222" }
+        ]
+      }
+    ])
+  })
+
+  test("conflicts retain equivalent evidence from the authoritative source", () => {
+    const figma = tokenSource("figma", "#ccc", { dark: "#222" })
+    figma.tokens.colors.brand.source.metadata = { variableAlias: { id: "gray-id" } }
+    const contract = new ContractBuilder(config("storybook", "auto-resolve")).build([
+      tokenSource("codebase", "#fff", { dark: "#000" }),
+      figma,
+      tokenSource("storybook", "#ffffff", { dark: "#000000" })
+    ])
+
+    expect(contract.conflicts).toMatchObject([
+      {
+        name: "colors.brand",
+        resolution: "auto",
+        sources: [
+          { source: { adapter: "codebase" }, value: "#fff" },
+          { source: { adapter: "figma", metadata: { variableAlias: { id: "gray-id" } } }, value: "#ccc" },
+          { source: { adapter: "storybook" }, value: "#ffffff" }
+        ]
+      },
+      {
+        name: "colors.brand.modes.dark",
+        resolution: "auto",
+        sources: [
+          { source: { adapter: "codebase" }, value: "#000" },
+          { source: { adapter: "figma" }, value: "#222" },
+          { source: { adapter: "storybook" }, value: "#000000" }
+        ]
+      }
+    ])
+    expect(contract.conflicts[0]?.suggestedFix).toContain("update 'figma' to match")
+  })
+
+  test("ordinary object property names can be observed as mode keys", () => {
+    const figma = tokenSource("figma", "#fff", { constructor: "#111", ["__proto__"]: "#222", toString: "#333" })
+    delete figma.tokens.colors.brand.modeSources
+    const contract = new ContractBuilder(config("figma")).build([
+      tokenSource("codebase", "#fff", { dark: "#000" }),
+      figma
+    ])
+
+    expect(contract.conflicts).toEqual([])
+    const token = contract.tokens.colors.brand
+    expect(Object.entries(token?.modes ?? {})).toEqual(
+      Object.entries({ dark: "#000", ...figma.tokens.colors.brand.modes })
+    )
+    expect(Object.entries(token?.modeSources ?? {})).toEqual([
+      ["dark", { adapter: "codebase" }],
+      ["constructor", { adapter: "figma" }],
+      ["__proto__", { adapter: "figma" }],
+      ["toString", { adapter: "figma" }]
+    ])
   })
 
   test("a source without a mode cannot erase a known mode while it wins the default", () => {

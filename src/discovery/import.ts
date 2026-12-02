@@ -6,6 +6,7 @@ import {
   guidanceOriginSchema,
   rationaleSchema
 } from "../rationale/schema"
+import { unresolvedFigmaAliasSourceSchema } from "../token-evidence"
 import type { PrimitivContract } from "../types"
 import { primitivContractSchema, summarizeValidationIssues } from "../types"
 
@@ -26,12 +27,13 @@ const componentSchema = z.looseObject({
   rationale: componentRationaleSchema.optional(),
   guidanceOrigin: guidanceOriginSchema.optional()
 })
+const effectiveTokenValueSchema = z.string().nullable()
 const tokenSchema = z.looseObject({
   name: z.string(),
-  value: z.string(),
+  value: effectiveTokenValueSchema,
   source: sourceSchema,
   rationale: rationaleSchema.optional(),
-  modes: z.record(z.string(), z.string()).optional(),
+  modes: z.record(z.string(), effectiveTokenValueSchema).optional(),
   modeSources: z.record(z.string(), sourceSchema).optional()
 })
 const sourceStatusSchema = z.looseObject({
@@ -58,8 +60,15 @@ export function importDiscoveryContract(input: unknown): PrimitivContract {
     validate(z.record(z.string(), z.unknown()), category)
     for (const token of Object.values(category)) {
       validate(tokenSchema, token)
+      if (token.value === null) validate(unresolvedFigmaAliasSourceSchema, token.source)
       // Inspect every own typed value: z.record may omit an opaque '__proto__' key.
-      for (const mode of Object.values(token.modes ?? {})) validate(z.string(), mode)
+      for (const [mode, value] of Object.entries(token.modes ?? {})) {
+        validate(effectiveTokenValueSchema, value)
+        if (value === null) {
+          const source = Object.getOwnPropertyDescriptor(token.modeSources ?? {}, mode)?.value
+          validate(unresolvedFigmaAliasSourceSchema, source)
+        }
+      }
       for (const source of Object.values(token.modeSources ?? {})) validate(sourceSchema, source)
     }
   }

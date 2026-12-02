@@ -39,6 +39,8 @@ See the [Primitiv documentation](https://primitiv.design/docs) for installation,
 - Provide read-only access from MCP-compatible agents and editors
 - Verify that the contract stays current in CI
 
+Contract format `0.4.0` preserves a Figma token when its value is an alias. For example, if `color/surface` points to `color/white`, the contract keeps both tokens and records the direct target on `color/surface`. If the scanner cannot resolve the alias in a given mode, that mode's value is `null`. Consumers that compare token values should check for `null` before comparing strings. The target ID and its published key, when available, are in `source.metadata.variableAlias` for the default value and `modeSources[mode].metadata.variableAlias` for a named mode.
+
 Primitiv also checks local JSX usage against each codebase component's complete finite prop domains. Known out-of-domain values produce a pending `within-source` conflict, even under `auto-resolve`. Align the JSX usage or widen the declared domain to resolve it. `warn` reports these conflicts without blocking; `error` and `verify --strict` exit with code 2. Dynamic values and incomplete domains remain unknown.
 
 When component evidence cannot be compared, `primitiv verify` reports a short diagnostic summary. Use `primitiv verify --verbose` for the reasons, or `--json` for a structured report. Diagnostics explain uncertainty and do not count as conflicts or directly fail verification; changes to them can still make the saved contract stale. `--fast` reports saved diagnostics instead of rebuilding them.

@@ -265,7 +265,7 @@ export class CodebaseScanner {
       return
     }
 
-    if (valuesEquivalent(existing.value, value, category) || conditional) return
+    if (existing.value === null || valuesEquivalent(existing.value, value, category) || conditional) return
 
     const redef = capture.redefs.get(key)
     if (redef) {

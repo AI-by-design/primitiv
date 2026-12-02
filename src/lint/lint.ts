@@ -94,6 +94,7 @@ function buildTokenIndex(contract: PrimitivContract): Map<string, TokenIndexEntr
       // Index the default first, then each theme-mode value, so a hardcoded dark-mode literal
       // (e.g. `#000` that only appears as this token's `dark` value) still smart-matches its token.
       for (const value of [token.value, ...Object.values(token.modes ?? {})]) {
+        if (value === null) continue
         const key = normalizeValue(value)
         // First match wins when multiple tokens (or modes) share a value (deferred decision).
         if (!index.has(key)) {

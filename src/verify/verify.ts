@@ -6,7 +6,7 @@ import { valuesEquivalent } from "../normalize/value"
 import { DEFAULT_GUIDANCE_PATH } from "../rationale/ingestion"
 import { safeDisplayText } from "../safe-display"
 import { sourceIgnorePatterns } from "../source-files"
-import type { Conflict, PrimitivConfig, PrimitivContract, Violation } from "../types"
+import type { Conflict, PrimitivConfig, PrimitivContract, SourceProvenance, Violation } from "../types"
 import { primitivContractSchema, summarizeValidationIssues } from "../types"
 import { compareComponentApi, formatComponentFieldPath } from "./component-api-drift"
 import { verifyDefaultContractSchema, verifyFastContractSchema, verifySharedContractSchema } from "./contract-schema"
@@ -432,10 +432,10 @@ function diffContracts(committed: PrimitivContract, fresh: PrimitivContract, fai
   const allCategories = new Set([...Object.keys(committed.tokens), ...Object.keys(fresh.tokens)])
   for (const category of allCategories) {
     type DiffToken = {
-      value: string
-      source?: { adapter?: string }
-      modes?: Record<string, string>
-      modeSources?: Record<string, { adapter?: string }>
+      value: string | null
+      source?: Partial<SourceProvenance>
+      modes?: Record<string, string | null>
+      modeSources?: Record<string, Partial<SourceProvenance>>
       rationale?: unknown
     }
     const committedTokens = (committed.tokens as Record<string, Record<string, DiffToken>>)[category] || {}
@@ -449,22 +449,43 @@ function diffContracts(committed: PrimitivContract, fresh: PrimitivContract, fai
       } else if (!f) {
         if (!failed.has(c.source?.adapter ?? "")) changes.push(`token removed: ${category}.${name}`)
       } else {
-        if (!valuesEquivalent(c.value, f.value, category)) {
-          changes.push(`token value changed: ${category}.${name} (${c.value} → ${f.value})`)
+        if (!failed.has(c.source?.adapter ?? "") && !failed.has(f.source?.adapter ?? "")) {
+          changes.push(
+            ...compareTokenSlot({
+              category,
+              name,
+              committed: { value: c.value, source: c.source },
+              fresh: { value: f.value, source: f.source }
+            })
+          )
         }
         if (!guidanceEquivalent(c.rationale, f.rationale)) changes.push(`token rationale changed: ${category}.${name}`)
         // Theme-mode drift is real drift even when the default value is unchanged.
         const cModes = c.modes ?? {}
         const fModes = f.modes ?? {}
         for (const mode of new Set([...Object.keys(cModes), ...Object.keys(fModes)])) {
-          const cv = cModes[mode]
-          const fv = fModes[mode]
-          if (cv === undefined) changes.push(`token mode added: ${category}.${name} (${mode}: ${fv})`)
-          else if (fv === undefined) {
-            const modeSource = c.modeSources?.[mode]?.adapter ?? c.source?.adapter ?? ""
-            if (!failed.has(modeSource)) changes.push(`token mode removed: ${category}.${name} (${mode}: ${cv})`)
-          } else if (!valuesEquivalent(cv, fv, category)) {
-            changes.push(`token mode changed: ${category}.${name} (${mode}: ${cv} → ${fv})`)
+          const cv = ownEntry(cModes, mode)
+          const fv = ownEntry(fModes, mode)
+          const committedSource = ownEntry(c.modeSources ?? {}, mode)
+          const freshSource = ownEntry(f.modeSources ?? {}, mode)
+          const committedAdapter = committedSource?.adapter ?? c.source?.adapter ?? ""
+          const freshAdapter = freshSource?.adapter ?? f.source?.adapter ?? ""
+          if (cv === undefined) {
+            const detail = fv === null ? mode : `${mode}: ${fv}`
+            changes.push(`token mode added: ${category}.${name} (${detail})`)
+          } else if (fv === undefined) {
+            const detail = cv === null ? mode : `${mode}: ${cv}`
+            if (!failed.has(committedAdapter)) changes.push(`token mode removed: ${category}.${name} (${detail})`)
+          } else if (!failed.has(committedAdapter) && !failed.has(freshAdapter)) {
+            changes.push(
+              ...compareTokenSlot({
+                category,
+                name,
+                mode,
+                committed: { value: cv, source: committedSource },
+                fresh: { value: fv, source: freshSource }
+              })
+            )
           }
         }
       }
@@ -713,6 +734,41 @@ function canonicalizeUses(
     canonical[canonicalId] = (canonical[canonicalId] ?? 0) + count
   }
   return canonical
+}
+
+function compareTokenSlot({
+  category,
+  name,
+  mode,
+  committed,
+  fresh
+}: {
+  category: string
+  name: string
+  mode?: string
+  committed: { value: string | null; source?: Partial<SourceProvenance> }
+  fresh: { value: string | null; source?: Partial<SourceProvenance> }
+}): string[] {
+  const changes: string[] = []
+  const before = committed.source?.adapter === "figma" ? committed.source.metadata?.variableAlias : undefined
+  const after = fresh.source?.adapter === "figma" ? fresh.source.metadata?.variableAlias : undefined
+  const label = mode === undefined ? `${category}.${name}` : `${category}.${name} (${mode})`
+  if (before?.id !== after?.id || before?.key !== after?.key) {
+    changes.push(`token alias binding changed: ${label}`)
+  }
+  if (committed.value === null || fresh.value === null) {
+    if (committed.value !== fresh.value) {
+      changes.push(`token value resolution changed: ${label} (${fresh.value === null ? "unresolved" : "resolved"})`)
+    }
+  } else if (!valuesEquivalent(committed.value, fresh.value, category)) {
+    const detail = `${committed.value} → ${fresh.value}`
+    changes.push(
+      mode === undefined
+        ? `token value changed: ${category}.${name} (${detail})`
+        : `token mode changed: ${category}.${name} (${mode}: ${detail})`
+    )
+  }
+  return changes
 }
 
 function ownEntry<T>(record: Record<string, T>, key: string): T | undefined {

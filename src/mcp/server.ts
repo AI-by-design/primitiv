@@ -36,7 +36,7 @@ import {
   MAX_CONFLICT_COMPONENT_IDS,
   MAX_IDENTIFIER_PATH_SEGMENTS
 } from "../safe-identifier"
-import type { Component, LintCategory, PrimitivContract, Rationale, TokenCategory } from "../types"
+import type { Component, LintCategory, PrimitivContract, Token, TokenCategory } from "../types"
 import { LINT_CATEGORIES, summarizeValidationIssues, TOKEN_CATEGORIES } from "../types"
 
 export class PrimitivMCPServer {
@@ -419,18 +419,7 @@ export class PrimitivMCPServer {
           })
         }
 
-        const stripSource = (
-          tokens: Record<
-            string,
-            {
-              name: string
-              value: string
-              references?: string[]
-              rationale?: Rationale
-              modes?: Record<string, string>
-            }
-          >
-        ) =>
+        const stripSource = (tokens: Record<string, Token>) =>
           Object.fromEntries(
             Object.entries(tokens).map(([k, t]) => [
               k,
@@ -512,7 +501,7 @@ export class PrimitivMCPServer {
       "get_token",
       {
         description:
-          "Look up a specific design token by name. Read-only, no side effects. Returns the token's name, value, and category, or an error if not found. Pass category to narrow search: " +
+          "Look up a specific design token by name. Read-only, no side effects. Returns the token's name, value, and category, or an error if not found. A null default or mode value means Figma observed an alias whose effective value is unavailable. Pass category to narrow search: " +
           `${TOKEN_CATEGORIES.join(", ")} (aliases like 'color'/'radius'/'z-index' are normalized). ` +
           "Omit category to search all. Use this when you know the token name. For a broad overview of all tokens, use get_design_context with category 'tokens' instead.",
         annotations: { readOnlyHint: true },

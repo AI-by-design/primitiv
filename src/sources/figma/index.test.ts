@@ -438,6 +438,49 @@ describe("FigmaAdapter — explicit mapping safety", () => {
     }
   }
 
+  test("keeps remote and mismatched alias targets as references without using their values", async () => {
+    const variable = (id: string, resolvedType: string, valuesByMode: Record<string, unknown>) => ({
+      id,
+      key: `key-${id}`,
+      name: id,
+      resolvedType,
+      variableCollectionId: "collection",
+      valuesByMode
+    })
+    const alias = (id: string) => ({ type: "VARIABLE_ALIAS", id })
+    const restore = mockFigmaVariables(
+      {
+        remote: { ...variable("remote", "FLOAT", { light: 8 }), remote: true },
+        mismatched: variable("mismatched", "STRING", { dark: "12", light: "8" }),
+        empty: variable("empty", "STRING", { light: "", dark: "visible" }),
+        spacing: variable("spacing", "FLOAT", { light: alias("remote"), dark: alias("mismatched") })
+      },
+      {
+        collection: {
+          defaultModeId: "light",
+          modes: [
+            { modeId: "light", name: "Light" },
+            { modeId: "dark", name: "Dark" }
+          ]
+        }
+      }
+    )
+    try {
+      const { tokens } = await new FigmaAdapter({ token: "test-token", fileId: "file123" }).scan()
+      expect(Object.keys(tokens.spacing)).toEqual(["spacing"])
+      expect(Object.keys(tokens.typography)).toEqual(["mismatched"])
+      expect(tokens.spacing.spacing).toMatchObject({
+        value: null,
+        modes: { dark: null },
+        references: ["key-mismatched", "key-remote"],
+        source: { metadata: { variableAlias: { id: "remote", key: "key-remote" } } },
+        modeSources: { dark: { metadata: { variableAlias: { id: "mismatched", key: "key-mismatched" } } } }
+      })
+    } finally {
+      restore()
+    }
+  })
+
   test("fails instead of silently overwriting tokens whose aliases collide", async () => {
     const restore = mockFigmaVariables(
       {

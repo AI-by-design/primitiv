@@ -33,6 +33,7 @@ interface FigmaVariable {
   name: string
   key?: string
   remote?: boolean
+  deletedButReferenced?: boolean
   resolvedType: string
   variableCollectionId: string
   valuesByMode?: Record<string, FigmaRawValue>
@@ -191,20 +192,22 @@ export class FigmaAdapter implements Source {
     const variables = data.meta?.variables || {}
     const collections = data.meta?.variableCollections || {}
 
+    const aliases = new FigmaAliasResolver(variables, collections)
+
     for (const variable of Object.values(variables)) {
       if (!variable || typeof variable !== "object" || Array.isArray(variable)) continue
-      if (variable.remote) continue
+      if (variable.remote || variable.deletedButReferenced) continue
+      if (!["COLOR", "FLOAT", "STRING"].includes(variable.resolvedType)) continue
       if (
         !boundedRequiredMetadata(variable.id) ||
         !boundedRequiredMetadata(variable.name) ||
-        !boundedRequiredMetadata(variable.resolvedType) ||
         !boundedRequiredMetadata(variable.variableCollectionId) ||
         (variable.key !== undefined && !boundedRequiredMetadata(variable.key))
       ) {
         continue
       }
 
-      const rawCollection = collections[variable.variableCollectionId]
+      const rawCollection = ownValue(collections, variable.variableCollectionId)
       const collection =
         rawCollection && typeof rawCollection === "object" && !Array.isArray(rawCollection) ? rawCollection : undefined
       const defaultModeId = collection?.defaultModeId
@@ -214,14 +217,13 @@ export class FigmaAdapter implements Source {
         variable.valuesByMode && typeof variable.valuesByMode === "object" && !Array.isArray(variable.valuesByMode)
           ? variable.valuesByMode
           : {}
-      const rawValue = valuesByMode[defaultModeId]
+      const rawValue = ownValue(valuesByMode, defaultModeId)
       if (rawValue === undefined || rawValue === null) continue
 
-      // Skip alias variables (references to other variables)
-      if (typeof rawValue === "object" && "type" in rawValue && rawValue.type === "VARIABLE_ALIAS") continue
-
-      const resolved = this.resolveValue(variable.resolvedType, rawValue, variable.key)
-      if (!resolved || !withinUtf8Limit(resolved, FIGMA_MAX_PROPERTY_VALUE_STRING_BYTES)) continue
+      const observed = this.readMode({ variable, modeId: defaultModeId, raw: rawValue, aliases })
+      if (!observed) continue
+      const references = new Set<string>()
+      if (observed.alias) references.add(observed.alias.key ?? observed.alias.id)
 
       const name = this.normalizeName(this.mappingFor(this.config.tokenAliases, variable.key) ?? variable.name)
       if (!withinUtf8Limit(name, FIGMA_MAX_METADATA_STRING_BYTES)) continue
@@ -249,16 +251,16 @@ export class FigmaAdapter implements Source {
           `Figma token mapping collision: variables '${existingIdentity}' and '${this.variableIdentity(variable)}' both resolve to '${category}.${name}'. Give each token a distinct name or tokenAliases value.`
         )
       }
-      const modes: Record<string, string> = {}
-      const modeSources: Record<string, SourceProvenance> = {}
-      const modeOrigins: Record<string, { id: string; name: string }> = {}
+      const modes: Record<string, string | null> = Object.create(null)
+      const modeSources: Record<string, SourceProvenance> = Object.create(null)
+      const modeOrigins = new Map<string, { id: string; name: string }>()
       const candidateModes = Array.isArray(collection?.modes) ? collection.modes : []
       const boundedModes = candidateModes.length <= FIGMA_MAX_PROPERTY_VALUES ? candidateModes : []
       const namedModes = new Map(
         boundedModes
           .filter(
             (mode): mode is { modeId: string; name: string } =>
-              boundedRequiredMetadata(mode.modeId) && boundedRequiredMetadata(mode.name)
+              boundedRequiredMetadata(mode?.modeId) && boundedRequiredMetadata(mode.name)
           )
           .map((mode) => [mode.modeId, mode.name])
       )
@@ -270,36 +272,66 @@ export class FigmaAdapter implements Source {
         if (!rawModeName) continue
         // Normalization is lexical only: "Night" becomes "night", never "dark". Semantic
         // aliases are an explicit future configuration decision, not an adapter guess.
-        const mode = this.normalizeModeName(this.config.modeAliases?.[modeId] ?? rawModeName)
+        const mode = this.normalizeModeName(ownValue(this.config.modeAliases, modeId) ?? rawModeName)
         if (!mode || !withinUtf8Limit(mode, FIGMA_MAX_METADATA_STRING_BYTES)) continue
-        if (typeof modeRawValue === "object" && "type" in modeRawValue && modeRawValue.type === "VARIABLE_ALIAS") {
-          continue
-        }
-        if (mode in modes) {
-          const existingMode = modeOrigins[mode]
+        const modeValue = this.readMode({ variable, modeId, raw: modeRawValue, aliases })
+        if (!modeValue) continue
+        const existingMode = modeOrigins.get(mode)
+        if (existingMode) {
           throw new Error(
             `Figma mode mapping collision for variable '${this.variableIdentity(variable)}': modes '${existingMode.name}' (${existingMode.id}) and '${rawModeName}' (${modeId}) both resolve to '${mode}'. Give each mode a distinct modeAliases value.`
           )
         }
-        const modeValue = this.resolveValue(variable.resolvedType, modeRawValue, variable.key)
-        if (!modeValue || !withinUtf8Limit(modeValue, FIGMA_MAX_PROPERTY_VALUE_STRING_BYTES)) continue
-        modes[mode] = modeValue
-        modeOrigins[mode] = { id: modeId, name: rawModeName }
+        modes[mode] = modeValue.value
+        modeOrigins.set(mode, { id: modeId, name: rawModeName })
+        if (modeValue.alias) references.add(modeValue.alias.key ?? modeValue.alias.id)
         modeSources[mode] = {
           ...source,
-          metadata: { ...source.metadata, modeId, modeName: rawModeName }
+          metadata: {
+            ...source.metadata,
+            modeId,
+            modeName: rawModeName,
+            ...(modeValue.alias ? { variableAlias: modeValue.alias } : {})
+          }
         }
       }
 
       tokens[category][name] = {
         name,
-        value: resolved,
-        source,
+        value: observed.value,
+        ...(references.size ? { references: [...references].sort() } : {}),
+        source: observed.alias
+          ? { ...source, metadata: { ...source.metadata, variableAlias: observed.alias, modeId: defaultModeId } }
+          : source,
         ...(Object.keys(modes).length > 0 ? { modes, modeSources } : {})
       }
     }
 
     return tokens
+  }
+
+  private readMode({
+    variable,
+    modeId,
+    raw,
+    aliases
+  }: {
+    variable: FigmaVariable
+    modeId: string
+    raw: FigmaRawValue
+    aliases: FigmaAliasResolver
+  }): { value: string | null; alias?: { id: string; key?: string } } | undefined {
+    const id = variableAliasId(raw)
+    const literal = id === undefined ? raw : aliases.literal(variable, modeId)
+    const resolved =
+      literal == null
+        ? null
+        : this.resolveValue({ type: variable.resolvedType, raw: literal, variableKey: variable.key })
+    const value =
+      resolved !== null && withinUtf8Limit(resolved, FIGMA_MAX_PROPERTY_VALUE_STRING_BYTES) ? resolved : null
+    if (id === undefined) return value ? { value } : undefined
+    const key = aliases.targetKey(id)
+    return { value, alias: key === undefined ? { id } : { id, key } }
   }
 
   private async extractComponents(): Promise<ComponentMap> {
@@ -719,15 +751,30 @@ export class FigmaAdapter implements Source {
   private mappingFor(mapping: Record<string, string> | undefined, stableKey: string | undefined): string | undefined {
     // A variable without Figma's publish-stable key cannot opt in to a mapping. In
     // particular, never fall back to mapping[""]: that makes an empty config key a wildcard.
-    return stableKey ? mapping?.[stableKey] : undefined
+    return stableKey ? ownValue(mapping, stableKey) : undefined
   }
 
   private variableIdentity(variable: FigmaVariable): string {
     return variable.key ?? variable.id
   }
 
-  private resolveValue(type: string, raw: FigmaRawValue, variableKey?: string): string | null {
-    if (type === "COLOR" && typeof raw === "object" && "r" in raw) {
+  private resolveValue({
+    type,
+    raw,
+    variableKey
+  }: {
+    type: string
+    raw: FigmaRawValue
+    variableKey?: string
+  }): string | null {
+    if (
+      type === "COLOR" &&
+      raw &&
+      typeof raw === "object" &&
+      "r" in raw &&
+      [raw.r, raw.g, raw.b].every(Number.isFinite) &&
+      (raw.a === undefined || Number.isFinite(raw.a))
+    ) {
       return this.rgbaToHex(raw.r, raw.g, raw.b, raw.a)
     }
     if (type === "FLOAT" && typeof raw === "number") {
@@ -771,6 +818,92 @@ export class FigmaAdapter implements Source {
       return "spacing"
     return "spacing" // default for numeric values
   }
+}
+
+class FigmaAliasResolver {
+  private readonly byId = new Map<string, FigmaVariable>()
+  private readonly literals = new Map<FigmaVariable, Map<string, FigmaRawValue | null>>()
+
+  constructor(
+    variables: Record<string, FigmaVariable>,
+    private readonly collections: Record<string, FigmaVariableCollection>
+  ) {
+    for (const variable of Object.values(variables)) {
+      if (variable && boundedRequiredMetadata(variable.id)) this.byId.set(variable.id, variable)
+    }
+  }
+
+  targetKey(id: string): string | undefined {
+    const key = this.byId.get(id)?.key
+    return boundedRequiredMetadata(key) ? key : undefined
+  }
+
+  literal(origin: FigmaVariable, modeId: string): FigmaRawValue | null {
+    let variable: FigmaVariable | undefined = origin
+    const defaults = modeId === ownValue(this.collections, origin.variableCollectionId)?.defaultModeId
+    const seen = new Map<FigmaVariable, string>()
+    let literal: FigmaRawValue | null = null
+    while (
+      variable &&
+      !variable.remote &&
+      !variable.deletedButReferenced &&
+      variable.resolvedType === origin.resolvedType &&
+      !seen.has(variable)
+    ) {
+      const inOrigin = variable.variableCollectionId === origin.variableCollectionId
+      // The contract default uses every collection's default. A named mode selects only
+      // the origin collection, so another multi-mode collection needs a consumer's selection.
+      const mode = inOrigin ? modeId : this.targetMode(variable.variableCollectionId, defaults)
+      if (mode === undefined) break
+      if (defaults || inOrigin) {
+        const cached = this.literals.get(variable)?.get(mode)
+        if (cached !== undefined) {
+          literal = cached
+          break
+        }
+      }
+      seen.set(variable, mode)
+      const raw: FigmaRawValue | undefined = ownValue(variable.valuesByMode, mode)
+      if (raw == null) break
+      const next = variableAliasId(raw)
+      if (next === undefined) {
+        literal = raw
+        break
+      }
+      variable = this.byId.get(next)
+    }
+    for (const [visited, mode] of seen) {
+      if (!defaults && visited.variableCollectionId !== origin.variableCollectionId) continue
+      const cache = this.literals.get(visited) ?? new Map<string, FigmaRawValue | null>()
+      cache.set(mode, literal)
+      this.literals.set(visited, cache)
+    }
+    return literal
+  }
+
+  private targetMode(collectionId: string, defaults: boolean): string | undefined {
+    const collection = ownValue(this.collections, collectionId)
+    const id = collection?.defaultModeId
+    if (!boundedRequiredMetadata(id)) return undefined
+    return defaults || (collection?.modes?.length === 1 && collection.modes[0]?.modeId === id) ? id : undefined
+  }
+}
+
+function ownValue<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.getOwnPropertyDescriptor(record, key) ? record[key] : undefined
+}
+
+function variableAliasId(value: FigmaRawValue | undefined): string | undefined {
+  if (
+    value &&
+    typeof value === "object" &&
+    "type" in value &&
+    value.type === "VARIABLE_ALIAS" &&
+    boundedRequiredMetadata(value.id)
+  ) {
+    return value.id
+  }
+  return undefined
 }
 
 function nonEmptyString(value: unknown): string | undefined {
