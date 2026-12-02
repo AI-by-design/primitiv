@@ -39,9 +39,6 @@
     "registry": "https://registry.npmjs.org",
     "access": "public"
   },
-  "overrides": {
-    "brace-expansion": "5.0.9"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/AI-by-design/primitiv.git"
@@ -55,7 +52,7 @@
     "@babel/parser": "^8.0.0",
     "@babel/types": "^8.0.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "glob": "^13.0.6",
+    "glob": "^14.0.6",
     "yaml": "^2.8.3",
     "zod": "^4.3.6"
   },
