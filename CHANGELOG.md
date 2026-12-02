@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.1](https://github.com/AI-by-design/primitiv/compare/v3.0.0...v3.0.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** upgrade glob to bound ignore pattern expansion ([#167](https://github.com/AI-by-design/primitiv/issues/167)) ([ffa116b](https://github.com/AI-by-design/primitiv/commit/ffa116b258fe36fa2dfbf96ee8f001b256ffc064))
+
 ## [3.0.0](https://github.com/AI-by-design/primitiv/compare/v2.21.2...v3.0.0) (2026-12-02)
 
 
