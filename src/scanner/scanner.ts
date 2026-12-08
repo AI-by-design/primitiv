@@ -5,24 +5,47 @@ import type * as t from "@babel/types"
 import { glob } from "glob"
 import { valuesEquivalent } from "../normalize/value"
 import { sourceIgnorePatterns } from "../source-files"
-import type { CodebaseSource, ComponentMap, TokenCategory, TokenMap, TokenRedefinition } from "../types"
+import type {
+  CodebaseInspection,
+  CodebaseSource,
+  ComponentMap,
+  TokenCategory,
+  TokenMap,
+  TokenRedefinition
+} from "../types"
 import { emptyTokenMap } from "../types"
 import { ComponentAnalyzer } from "./component-analysis"
+import { inspectCodebase } from "./inspection"
 
 export class CodebaseScanner {
-  constructor(private config: CodebaseSource) {}
+  constructor(
+    private config: CodebaseSource,
+    private repositoryRoot?: string
+  ) {}
 
   async scan(): Promise<{
     tokens: TokenMap
     components: ComponentMap
     internalCssVars: number
     redefinitions: TokenRedefinition[]
+    inspection?: CodebaseInspection
   }> {
     const files = await this.getFiles()
     const componentAnalyzer = new ComponentAnalyzer()
     const { tokens, internalCssVars, redefinitions } = await this.extractTokens(files, componentAnalyzer)
     const components = componentAnalyzer.finish()
-    return { tokens, components, internalCssVars, redefinitions }
+    const inspection =
+      this.repositoryRoot === undefined
+        ? undefined
+        : await inspectCodebase({
+            repositoryRoot: this.repositoryRoot,
+            source: this.config,
+            files,
+            components,
+            tokens,
+            redefinitions
+          })
+    return { tokens, components, internalCssVars, redefinitions, inspection }
   }
 
   private async getFiles(): Promise<string[]> {
@@ -66,12 +89,13 @@ export class CodebaseScanner {
     let internalCssVars = 0
 
     for (const file of files) {
-      const content = fs.readFileSync(path.resolve(this.config.root, file), "utf-8")
       const ext = path.extname(file)
+      if (ext !== ".css" && ext !== ".tsx" && ext !== ".ts" && ext !== ".jsx") continue
+      const content = fs.readFileSync(path.resolve(this.config.root, file), "utf-8")
 
       if (ext === ".css") {
         internalCssVars += this.extractCSSTokens({ content, file, tokens, capture })
-      } else if (ext === ".ts" || ext === ".tsx" || ext === ".jsx") {
+      } else {
         const parsed = parseProgram(content)
         if (parsed) {
           this.extractTSTokens(parsed.program, file, tokens, registry, pending, capture)
