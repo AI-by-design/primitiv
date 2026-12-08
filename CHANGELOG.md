@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.0](https://github.com/AI-by-design/primitiv/compare/v3.0.1...v3.1.0) (2026-12-08)
+
+
+### Features
+
+* report scoped Markdown guides and repository-relative definitions ([#169](https://github.com/AI-by-design/primitiv/issues/169)) ([b71c782](https://github.com/AI-by-design/primitiv/commit/b71c7822dec9cbcd4fe04c2e1309107012d4a154))
+
 ## [3.0.1](https://github.com/AI-by-design/primitiv/compare/v3.0.0...v3.0.1) (2026-12-02)
 
 
