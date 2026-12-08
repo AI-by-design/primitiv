@@ -19,6 +19,7 @@ import type {
 } from "./rationale/schema"
 import {
   DEFAULT_MAX_IDENTIFIER_CHARS,
+  hasUnsafeIdentifierCodePoint,
   isSafeIdentifierPath,
   isSafeNonEmptyIdentifier,
   isWithinDurableParticipantBounds,
@@ -179,6 +180,8 @@ export interface Source {
 export interface SourceProvenance {
   adapter: SourceAdapter
   file?: string
+  // Verified definition path relative to the repository root passed to buildContract.
+  repositoryFile?: string
   line?: number
   metadata?: Record<string, unknown> & {
     // Direct Figma binding for this value. The ID is observed even when the target is unavailable.
@@ -200,6 +203,27 @@ export interface SourceStatus {
   // Present on "failed": sanitized message — status code + short reason only,
   // never a response body or URL (the contract gets committed and fed to LLMs).
   error?: string
+}
+
+export interface CodebaseInspection {
+  // Relative to buildContract's cwd. Null means the scan root is outside that workspace.
+  root: string | null
+  patterns: string[]
+  ignore: string[]
+  // Verified repository paths selected for source extraction, bounded for contract size.
+  files: string[]
+  filesTruncated: boolean
+  // Includes configured Markdown and Markdown colocated with inspected component definitions.
+  guides: {
+    status: "ok" | "partial"
+    items: CodebaseGuide[]
+  }
+}
+
+export interface CodebaseGuide {
+  title: string
+  path: string
+  components: Array<{ componentId: string; evidence: "file-link" | "companion" }>
 }
 
 // The resolved contract — single source of truth
@@ -224,6 +248,8 @@ export interface PrimitivContract {
   violations?: Violation[]
   // Optional so pre-2.2 contracts load. Keyed "codebase" | "figma" | "storybook".
   sourceStatuses?: Record<string, SourceStatus>
+  // Absent on older contracts or when the codebase source did not complete.
+  codebaseInspection?: CodebaseInspection
   // Optional generated guidance evidence. Absence means unknown health, not healthy absence.
   guidanceHealth?: GuidanceHealth
   // Bounded reasons reconciliation could not make a comparison claim. Optional
@@ -591,6 +617,18 @@ export const primitivConfigSchema = z.looseObject({
     .optional()
 })
 
+const repositoryPathSchema = z
+  .string()
+  .refine(
+    (file) =>
+      file.length > 0 &&
+      !file.includes("\\") &&
+      !hasUnsafeIdentifierCodePoint(file) &&
+      !/^[a-z]:/i.test(file) &&
+      file.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+    "must be relative to the repository root"
+  )
+
 export const primitivContractSchema = z
   .looseObject({
     version: z.string(),
@@ -599,6 +637,31 @@ export const primitivContractSchema = z
     tokens: z.record(z.string(), z.unknown()),
     components: z.record(z.string(), z.unknown()),
     conflicts: z.array(z.unknown()),
+    codebaseInspection: z
+      .strictObject({
+        root: z.union([repositoryPathSchema, z.literal("."), z.null()]),
+        patterns: z.array(z.string()),
+        ignore: z.array(z.string()),
+        files: z.array(repositoryPathSchema),
+        filesTruncated: z.boolean(),
+        guides: z.strictObject({
+          status: z.enum(["ok", "partial"]),
+          items: z.array(
+            z.strictObject({
+              path: repositoryPathSchema,
+              title: z.string().min(1).max(200),
+              components: z.array(
+                z.strictObject({
+                  componentId: machineIdentifierSchema,
+                  evidence: z.enum(["file-link", "companion"])
+                })
+              )
+            })
+          )
+        })
+      })
+      .optional(),
+
     comparisonDiagnostics: z
       .strictObject({
         total: z.number().int().nonnegative(),

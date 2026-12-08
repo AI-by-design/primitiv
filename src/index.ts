@@ -10,6 +10,7 @@ import { FigmaAdapter } from "./sources/figma"
 import { StorybookAdapter } from "./sources/storybook"
 import type {
   BuildContractOptions,
+  CodebaseInspection,
   ConfigMode,
   PrimitivConfig,
   PrimitivContract,
@@ -72,6 +73,8 @@ export type {
   AtomicLevel,
   AvoidanceGuidance,
   BuildContractOptions,
+  CodebaseGuide,
+  CodebaseInspection,
   ComparisonDiagnostic,
   ComparisonDiagnosticReason,
   ComparisonDiagnostics,
@@ -138,6 +141,7 @@ export async function buildContract(
   const config = loadConfiguration({ configPath, cwd, configMode })
   const projectRoot = path.dirname(resolvedConfigPath)
   const sources = []
+  let codebaseInspection: CodebaseInspection | undefined
   // Every known source gets a status so the contract distinguishes "not configured"
   // (skipped) from "configured but failed" (failed) — a failed remote scan must never
   // silently read as an emptied source.
@@ -153,8 +157,9 @@ export async function buildContract(
   if (config.sources.codebase) {
     log("🔍 Scanning codebase...")
     try {
-      const scanner = new CodebaseScanner(config.sources.codebase)
-      const { tokens, components, internalCssVars, redefinitions } = await scanner.scan()
+      const scanner = new CodebaseScanner(config.sources.codebase, cwd)
+      const { tokens, components, internalCssVars, redefinitions, inspection } = await scanner.scan()
+      codebaseInspection = inspection
       sources.push({ name: "codebase", tokens, components, redefinitions })
       sourceStatuses.codebase = {
         status: "ok",
@@ -217,6 +222,7 @@ export async function buildContract(
   const contract = builder.build(sources, { sourceStatuses })
   contract.sourceRoot = projectRoot
   contract.configPath = resolvedConfigPath
+  if (codebaseInspection) contract.codebaseInspection = codebaseInspection
 
   // Non-blocking notice: same-name components now coexist under qualified ids instead of
   // first-wins. Surfaced so nobody mistakes a multi-id name for a duplicate-scan bug.
