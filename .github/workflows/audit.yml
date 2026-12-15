@@ -1,0 +1,20 @@
+name: Dependency audit
+
+# Runs on a schedule and by hand only, so a newly published advisory never blocks an unrelated pull request.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      # bun audit reads bun.lock directly and exits non-zero when any advisory matches.
+      - name: Audit bun.lock
+        run: bun audit

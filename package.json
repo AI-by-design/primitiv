@@ -51,10 +51,10 @@
   "dependencies": {
     "@babel/parser": "^8.0.0",
     "@babel/types": "^8.0.0",
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "glob": "^14.0.6",
     "yaml": "^2.8.3",
-    "zod": "^4.3.6"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.12",
